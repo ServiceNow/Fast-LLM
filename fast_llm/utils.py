@@ -333,7 +333,7 @@ def compare_nested(config_a, config_b, errors: list | None = None, prefix: tuple
     # Check for equality of both values and types.
     if type(config_a) != type(config_b):
         errors.append(f"Type mismatch for key `{".".join(prefix)}`: {type(config_a)} != {type(config_b)}")
-    if isinstance(config_a, dict):
+    elif isinstance(config_a, dict):
         for key in config_a.keys() | config_b.keys():
             key_ = prefix + (key,)
             if key not in config_a:

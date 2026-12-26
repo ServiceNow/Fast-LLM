@@ -2,12 +2,13 @@
 
 import typing
 
-from fast_llm.engine.checkpoint.config import CheckpointFormat
+from fast_llm.engine.checkpoint.config import CheckpointFormat, CheckpointSaveConfig
 from fast_llm.engine.checkpoint.external import (
     SplitWeightConverter,
     WeightConverter,
 )
 from fast_llm.engine.checkpoint.huggingface import HuggingfaceStateDictCheckpointHandler
+from fast_llm.engine.multi_stage.config import CheckpointMetadata
 from fast_llm.functional.config import ActivationType
 from fast_llm.layers.attention.config import AttentionConfig
 from fast_llm.layers.attention.rotary.config import DefaultRotaryConfig, ProportionalRotaryConfig
@@ -689,6 +690,12 @@ class Gemma4HuggingfaceCheckpointHandler(HuggingfaceStateDictCheckpointHandler):
     format: typing.ClassVar[type[CheckpointFormat]] = Gemma4CheckpointFormat
     architecture: typing.ClassVar[str] = "Gemma4ForCausalLM"
     base_model_converter_class: typing.ClassVar[type[Gemma4BaseModelConverter]] = Gemma4BaseModelConverter
+
+    def save(self, config: CheckpointSaveConfig, metadata: CheckpointMetadata) -> None:
+        decoder = self._model.config.base_model.decoder
+        if isinstance(decoder, PatternBlockSequenceConfig) and decoder.loop is not None and decoder.loop.passes > 1:
+            raise ValueError("Gemma 4 export cannot preserve shared decoder passes. Use format: fast_llm.")
+        super().save(config, metadata)
 
     @classmethod
     def get_huggingface_model_type(cls) -> str:

@@ -3,7 +3,7 @@ import logging
 import typing
 import warnings
 
-from fast_llm.config import Field, FieldHint, check_field, config_class
+from fast_llm.config import Config, Field, FieldHint, check_field, config_class
 from fast_llm.engine.base_model.config import ModuleConfig
 from fast_llm.engine.config_utils.parameter import combine_lr_scales
 from fast_llm.engine.config_utils.tensor_dim import TensorDim
@@ -143,6 +143,14 @@ class FixedBlockSequenceConfig(BlockSequenceConfig):
         return self.block
 
 
+@config_class()
+class BlockLoopConfig(Config):
+    start: int = Field(desc="First block in the shared core, zero-based.")
+    end: int = Field(desc="Exclusive end of the shared core.")
+    passes: int = Field(default=2, desc="Total executions of the shared core.", valid=check_field(Assert.geq, 1))
+    damped: bool = Field(default=False, desc="Scale each core residual by the inverse of the pass count.")
+
+
 @config_class(dynamic_type={BlockSequenceConfig: "pattern"})
 class PatternBlockSequenceConfig(BlockSequenceConfig):
     _abstract = False
@@ -158,6 +166,11 @@ class PatternBlockSequenceConfig(BlockSequenceConfig):
         hint=FieldHint.architecture,
         valid=check_field(Assert.geq, 0),
     )
+    loop: BlockLoopConfig | None = Field(
+        default=None,
+        desc="Optional shared-weight loop over a Gemma 4 decoder macro-block.",
+        hint=FieldHint.architecture,
+    )
 
     def _validate(self):
         if not self.blocks:
@@ -172,6 +185,14 @@ class PatternBlockSequenceConfig(BlockSequenceConfig):
             warnings.warn(f"The following blocks are defined but unused: {extra}")
 
         super()._validate()
+
+        if self.loop is not None:
+            start, end = self.loop.start, self.loop.end
+            if not 0 <= start < end < self.num_blocks:
+                raise ValueError("The shared core must be a nonempty block range before the last decoder block.")
+            gemma_blocks = {"sliding_attention", "full_attention"}
+            if not set(self.expanded_pattern[start:end]) <= gemma_blocks:
+                raise ValueError("The shared core must use supported Gemma 4 attention blocks.")
 
     @property
     def last_block_config(self) -> BlockConfig:
