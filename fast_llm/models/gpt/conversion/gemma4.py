@@ -2,6 +2,8 @@
 
 import typing
 
+import torch
+
 from fast_llm.engine.checkpoint.config import CheckpointFormat, CheckpointSaveConfig
 from fast_llm.engine.checkpoint.external import (
     SplitWeightConverter,
@@ -12,7 +14,7 @@ from fast_llm.engine.multi_stage.config import CheckpointMetadata
 from fast_llm.functional.config import ActivationType
 from fast_llm.layers.attention.config import AttentionConfig
 from fast_llm.layers.attention.rotary.config import DefaultRotaryConfig, ProportionalRotaryConfig
-from fast_llm.layers.block.config import PatternBlockSequenceConfig
+from fast_llm.layers.block.config import LOOP_GATE_STORAGE_SIZE, PatternBlockSequenceConfig
 from fast_llm.layers.common.normalization.config import FixedRMSNormConfig, RMSNormalizationConfig
 from fast_llm.layers.decoder.config import DecoderBlockConfig
 from fast_llm.layers.decoder.mlp.config import HybridMoEMLPConfig, MLPConfig, MoEMLPConfig
@@ -690,6 +692,25 @@ class Gemma4HuggingfaceCheckpointHandler(HuggingfaceStateDictCheckpointHandler):
     format: typing.ClassVar[type[CheckpointFormat]] = Gemma4CheckpointFormat
     architecture: typing.ClassVar[str] = "Gemma4ForCausalLM"
     base_model_converter_class: typing.ClassVar[type[Gemma4BaseModelConverter]] = Gemma4BaseModelConverter
+
+    @property
+    def _loop_gate_name(self) -> str | None:
+        decoder = self._model.config.base_model.decoder
+        if isinstance(decoder, PatternBlockSequenceConfig) and decoder.loop is not None and decoder.loop.gated:
+            return f"decoder.{decoder.loop.start}.loop_gate"
+        return None
+
+    def _create_weight_converters(self) -> list[WeightConverter]:
+        converters = super()._create_weight_converters()
+        if (name := self._loop_gate_name) is not None:
+            converters.append(WeightConverter(name, name))
+        return converters
+
+    def _load_weights(self, config, device):
+        yield from super()._load_weights(config, device)
+        # The stock Gemma checkpoint has no recurrence gate. Native checkpoints load it normally.
+        if (name := self._loop_gate_name) is not None:
+            yield name, "weights", torch.zeros(LOOP_GATE_STORAGE_SIZE, device=device)
 
     def save(self, config: CheckpointSaveConfig, metadata: CheckpointMetadata) -> None:
         decoder = self._model.config.base_model.decoder

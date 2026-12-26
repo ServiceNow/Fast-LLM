@@ -7,13 +7,19 @@ import torch.nn
 
 from fast_llm.engine.base_model.base_model import Layer, LayerWithNamespace
 from fast_llm.engine.base_model.config import LossDef, ResourceUsageConfig
+from fast_llm.engine.config_utils.initialization import init_zeros_
 from fast_llm.engine.config_utils.tensor_dim import TensorDim
 from fast_llm.engine.distributed.config import DistributedConfig
 from fast_llm.engine.distributed.distributed import Distributed
 from fast_llm.layers.block.block import BlockBase
-from fast_llm.layers.block.config import BlockKwargs, FixedBlockSequenceConfig, PatternBlockSequenceConfig
+from fast_llm.layers.block.config import (
+    LOOP_GATE_STORAGE_SIZE,
+    BlockKwargs,
+    FixedBlockSequenceConfig,
+    PatternBlockSequenceConfig,
+)
 from fast_llm.layers.common.peft.config import PeftConfig
-from fast_llm.tensor import TensorMeta
+from fast_llm.tensor import ParameterMeta, TensorMeta
 from fast_llm.utils import safe_merge_dicts
 
 
@@ -80,12 +86,19 @@ class LoopedBlockRange(Layer):
     """Schedule the shared core atomically so all passes use the same ZeRO buffers."""
 
     def __init__(
-        self, layers: list[Layer], passes: int, distributed_config: DistributedConfig, *, damped: bool = False
+        self,
+        layers: list[Layer],
+        passes: int,
+        distributed_config: DistributedConfig,
+        *,
+        damped: bool = False,
+        gated: bool = False,
     ):
         super().__init__(distributed_config)
         self._layers = torch.nn.ModuleList(layers)
         self._passes = passes
         self._damped = damped
+        self._gated = gated
         self.module_name = layers[0].module_name
         self.layer_count = sum(layer.layer_count for layer in layers)
 
@@ -98,11 +111,16 @@ class LoopedBlockRange(Layer):
         self, input_: torch.Tensor, kwargs: dict, losses: dict | None = None, metrics: dict | None = None
     ) -> torch.Tensor:
         # The attention cache lists are shared across namespaces and indexed in execution order.
-        for _ in range(self._passes):
+        anchor = input_
+        is_meta = isinstance(anchor, TensorMeta)
+        for pass_index in range(self._passes):
+            if pass_index and self._gated and not is_meta:
+                gate = self._layers[0].unwrap().loop_gate[0].tanh()
+                input_ = anchor + gate * (input_ - anchor)
             pass_input = input_
             for layer in self._layers:
                 input_ = layer(input_, kwargs, losses, metrics)
-            if self._damped and not isinstance(pass_input, TensorMeta):
+            if self._damped and not is_meta:
                 input_ = pass_input + (input_ - pass_input) / self._passes
         return input_
 
@@ -147,6 +165,15 @@ class PatternBlockSequence[ConfigType: PatternBlockSequenceConfig](BlockBase[Con
             ]
         )
 
+        if (loop := config.loop) is not None and loop.gated:
+            # Attach to a native block so normal naming, ZeRO and checkpointing own the gate.
+            self[loop.start].loop_gate = ParameterMeta.from_dims(
+                (TensorDim("loop_gate", LOOP_GATE_STORAGE_SIZE),),
+                init_method=init_zeros_,
+                weight_decay=False,
+                lr_scale=100.0,
+            )
+
     @functools.cached_property
     def _layers_with_namespace(self) -> list[Layer]:
         # This needs to be in a property because `module_name` is set after `__init__`.
@@ -166,7 +193,11 @@ class PatternBlockSequence[ConfigType: PatternBlockSequenceConfig](BlockBase[Con
         if len(layers) != len(self):
             raise ValueError("Looped decoder execution requires one schedulable layer per block.")
         core = LoopedBlockRange(
-            layers[loop.start : loop.end], loop.passes, self._distributed_config, damped=loop.damped
+            layers[loop.start : loop.end],
+            loop.passes,
+            self._distributed_config,
+            damped=loop.damped,
+            gated=loop.gated,
         )
         return [*layers[: loop.start], core, *layers[loop.end :]]
 

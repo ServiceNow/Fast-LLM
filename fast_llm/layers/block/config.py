@@ -143,12 +143,22 @@ class FixedBlockSequenceConfig(BlockSequenceConfig):
         return self.block
 
 
+# Store one scalar in an aligned buffer so packed GPU weights keep their alignment.
+LOOP_GATE_STORAGE_SIZE = 128
+
+
 @config_class()
 class BlockLoopConfig(Config):
     start: int = Field(desc="First block in the shared core, zero-based.")
     end: int = Field(desc="Exclusive end of the shared core.")
     passes: int = Field(default=2, desc="Total executions of the shared core.", valid=check_field(Assert.geq, 1))
     damped: bool = Field(default=False, desc="Scale each core residual by the inverse of the pass count.")
+    gated: bool = Field(default=False, desc="Learn a zero-initialized gate from the anchor to the previous output.")
+
+    def _validate(self):
+        super()._validate()
+        if self.gated and (self.damped or self.passes == 1):
+            raise ValueError("A gated loop requires at least two passes and no fixed damping.")
 
 
 @config_class(dynamic_type={BlockSequenceConfig: "pattern"})
