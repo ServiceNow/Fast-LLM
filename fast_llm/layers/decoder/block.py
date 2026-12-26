@@ -167,9 +167,21 @@ class DecoderBlock[ConfigType: DecoderBlockConfig](Block[ConfigType]):
         hidden_dims = (kwargs.get(BlockKwargs.hidden_token_dim), self._hidden_dim)
         self._debug(None, "begin", hidden_dims, kwargs)
         fw_input = input_
-        hidden_states = self.norm_1(input_)
-        self._debug(hidden_states, "norm_1", hidden_dims, kwargs)
-        hidden_states, bias = self.mixer(hidden_states, kwargs, metrics=metrics)
+        summaries = kwargs.get(BlockKwargs.loop_message_summaries)
+        if summaries is None:
+            hidden_states = self.norm_1(input_)
+            self._debug(hidden_states, "norm_1", hidden_dims, kwargs)
+            hidden_states, bias = self.mixer(hidden_states, kwargs, metrics=metrics)
+        else:
+            query, key, value, mlp_message = self.loop_messages.read(summaries)
+            gates = self.loop_messages.gates
+            query_input = self.norm_1(gates["query"](input_, query))
+            key_input = self.norm_1(gates["key"](input_, key))
+            value_input = self.norm_1(gates["value"](input_, value))
+            self._debug(query_input, "norm_1", hidden_dims, kwargs)
+            hidden_states, bias = self.mixer._forward(
+                query_input, kwargs, metrics=metrics, key_input=key_input, value_input=value_input
+            )
 
         self._debug(hidden_states.detach(), "mixer_output", hidden_dims, kwargs, bias=bias)
         if self._config.distillation_model is not None and self.training:
@@ -186,7 +198,8 @@ class DecoderBlock[ConfigType: DecoderBlockConfig](Block[ConfigType]):
         with set_generator(generator):
             input_ = self._bias_dropout_add(hidden_states, bias, input_)
         self._debug(input_, "mixer_residual", hidden_dims, kwargs)
-        hidden_states = self.norm_2(input_)
+        mlp_input = input_ if summaries is None else gates["mlp"](input_, mlp_message)
+        hidden_states = self.norm_2(mlp_input)
         self._debug(hidden_states, "norm_2", hidden_dims, kwargs)
         hidden_states, bias = self.mlp(hidden_states, kwargs, losses, metrics)
         if self.post_mlp_norm is not None:

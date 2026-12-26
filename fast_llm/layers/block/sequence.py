@@ -18,6 +18,7 @@ from fast_llm.layers.block.config import (
     FixedBlockSequenceConfig,
     PatternBlockSequenceConfig,
 )
+from fast_llm.layers.block.loop_messages import LoopMessageReader
 from fast_llm.layers.common.peft.config import PeftConfig
 from fast_llm.tensor import ParameterMeta, TensorMeta
 from fast_llm.utils import safe_merge_dicts
@@ -93,12 +94,14 @@ class LoopedBlockRange(Layer):
         *,
         damped: bool = False,
         gated: bool = False,
+        message_gated: bool = False,
     ):
         super().__init__(distributed_config)
         self._layers = torch.nn.ModuleList(layers)
         self._passes = passes
         self._damped = damped
         self._gated = gated
+        self._message_gated = message_gated
         self.module_name = layers[0].module_name
         self.layer_count = sum(layer.layer_count for layer in layers)
 
@@ -113,6 +116,8 @@ class LoopedBlockRange(Layer):
         # The attention cache lists are shared across namespaces and indexed in execution order.
         anchor = input_
         is_meta = isinstance(anchor, TensorMeta)
+        if self._message_gated and not is_meta:
+            return self._forward_with_messages(anchor, kwargs, losses, metrics)
         for pass_index in range(self._passes):
             if pass_index and self._gated and not is_meta:
                 gate = self._layers[0].unwrap().loop_gate[0].tanh()
@@ -122,6 +127,20 @@ class LoopedBlockRange(Layer):
                 input_ = layer(input_, kwargs, losses, metrics)
             if self._damped and not is_meta:
                 input_ = pass_input + (input_ - pass_input) / self._passes
+        return input_
+
+    def _forward_with_messages(self, anchor, kwargs, losses, metrics):
+        previous = None
+        midpoint = len(self._layers) // 2
+        for pass_index in range(self._passes):
+            input_ = anchor
+            for index, layer in enumerate(self._layers):
+                if index == midpoint:
+                    middle = input_
+                extra_kwargs = None if previous is None else {BlockKwargs.loop_message_summaries: previous}
+                input_ = layer(input_, kwargs, losses, metrics, extra_kwargs=extra_kwargs)
+            if pass_index + 1 < self._passes:
+                previous = LoopMessageReader.summarize(middle - anchor, input_ - middle)
         return input_
 
     def get_compute_usage(self, input_: TensorMeta, kwargs: dict, config: ResourceUsageConfig) -> int:
@@ -174,6 +193,12 @@ class PatternBlockSequence[ConfigType: PatternBlockSequenceConfig](BlockBase[Con
                 lr_scale=100.0,
             )
 
+        if config.loop is not None and config.loop.message_gate_rank:
+            if hidden_dim.size != hidden_dim.global_size or hidden_dim.global_size % 32:
+                raise ValueError("Message gates require local, aligned hidden channels.")
+            for index in range(config.loop.start, config.loop.end):
+                self[index].loop_messages = LoopMessageReader(hidden_dim.global_size, config.loop.message_gate_rank)
+
     @functools.cached_property
     def _layers_with_namespace(self) -> list[Layer]:
         # This needs to be in a property because `module_name` is set after `__init__`.
@@ -198,6 +223,7 @@ class PatternBlockSequence[ConfigType: PatternBlockSequenceConfig](BlockBase[Con
             self._distributed_config,
             damped=loop.damped,
             gated=loop.gated,
+            message_gated=bool(loop.message_gate_rank),
         )
         return [*layers[: loop.start], core, *layers[loop.end :]]
 

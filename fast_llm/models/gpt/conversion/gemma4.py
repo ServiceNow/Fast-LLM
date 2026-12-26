@@ -700,17 +700,29 @@ class Gemma4HuggingfaceCheckpointHandler(HuggingfaceStateDictCheckpointHandler):
             return f"decoder.{decoder.loop.start}.loop_gate"
         return None
 
+    def _message_gate_names(self) -> list[str]:
+        return sorted(name for name in self._model.parameter_names if ".loop_messages." in name)
+
     def _create_weight_converters(self) -> list[WeightConverter]:
         converters = super()._create_weight_converters()
         if (name := self._loop_gate_name) is not None:
             converters.append(WeightConverter(name, name))
+        converters.extend(WeightConverter(name, name) for name in self._message_gate_names())
         return converters
 
     def _load_weights(self, config, device):
         yield from super()._load_weights(config, device)
-        # The stock Gemma checkpoint has no recurrence gate. Native checkpoints load it normally.
+        # The stock Gemma checkpoint has no recurrence gates. Native checkpoints load them normally.
         if (name := self._loop_gate_name) is not None:
             yield name, "weights", torch.zeros(LOOP_GATE_STORAGE_SIZE, device=device)
+
+        # Reproduce the same inserted weights on every importing rank.
+        generator = torch.Generator().manual_seed(self._model.config.distributed.seed)
+        for name in self._message_gate_names():
+            meta = self._model.get_parameter_stage(name).get_parameter_meta(name)
+            tensor = torch.empty(meta.global_shape, dtype=meta.dtype)
+            meta.param_init_method(meta, tensor, generator)
+            yield name, "weights", tensor.to(device)
 
     def save(self, config: CheckpointSaveConfig, metadata: CheckpointMetadata) -> None:
         decoder = self._model.config.base_model.decoder

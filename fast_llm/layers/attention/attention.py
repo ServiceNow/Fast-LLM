@@ -386,9 +386,24 @@ class Attention[ConfigType: AttentionConfig](BlockWithBias[ConfigType]):
         return leaf.grad
 
     def _query_key_value_forward(
-        self, input_: torch.Tensor, kwargs: dict[str, typing.Any]
+        self,
+        input_: torch.Tensor,
+        kwargs: dict[str, typing.Any],
+        key_input: torch.Tensor | None = None,
+        value_input: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, dict[str, typing.Any]]:
-        key_value, key_value_context = self.key_value.forward_only(input_)
+        split_inputs = key_input is not None
+        value_context = None
+        if split_inputs:
+            # Full-attention blocks apply the same stored projection to both inputs.
+            key, key_value_context = self.key_value.forward_only(key_input)
+            value, value_context = self.key_value.forward_only(value_input)
+            if not self._config.shared_key_value:
+                key = key.chunk(2, dim=-1)[0]
+                value = value.chunk(2, dim=-1)[1]
+            key_value = torch.cat((key, value), dim=-1)
+        else:
+            key_value, key_value_context = self.key_value.forward_only(input_)
 
         handle = None
 
@@ -402,7 +417,7 @@ class Attention[ConfigType: AttentionConfig](BlockWithBias[ConfigType]):
             handle.wait()
 
         query_unflat = query.unflatten(1, (self._local_heads, self._config.head_size))
-        if self._config.shared_key_value:
+        if self._config.shared_key_value and not split_inputs:
             kv_unflat = key_value.unflatten(1, (self._local_head_groups, self._config.head_size))
             kv_unflat = torch.cat([kv_unflat, kv_unflat], dim=1)
         else:
@@ -437,6 +452,8 @@ class Attention[ConfigType: AttentionConfig](BlockWithBias[ConfigType]):
         context = {
             "query": query_context,
             "key_value": key_value_context,
+            "value": value_context,
+            "split_inputs": split_inputs,
             "rotary": rotary_context,
             "query_norm": query_norm_context,
             "key_norm": key_norm_context,
@@ -446,7 +463,7 @@ class Attention[ConfigType: AttentionConfig](BlockWithBias[ConfigType]):
 
     def _query_key_value_backward(
         self, query_grad: torch.Tensor, key_value_grad: torch.Tensor, context: dict
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, None, torch.Tensor, torch.Tensor]:
         # TODO: De-allocate qkv grads quicker.
         key_value_grad, handle = reduce_scatter_op(
             key_value_grad,
@@ -476,7 +493,8 @@ class Attention[ConfigType: AttentionConfig](BlockWithBias[ConfigType]):
             value_grad = self._backward_norm_capture(value_norm_context, value_grad)
             key_value_grad = torch.cat([key_grad, value_grad], dim=1)
 
-        if self._config.shared_key_value:
+        split_inputs = context["split_inputs"]
+        if self._config.shared_key_value and not split_inputs:
             key_grad, value_grad = key_value_grad.chunk(2, dim=1)
             key_value_grad = (key_grad + value_grad).flatten(1)
         else:
@@ -488,6 +506,14 @@ class Attention[ConfigType: AttentionConfig](BlockWithBias[ConfigType]):
             else:
                 key_value_grad = reduce_op(key_value_grad, group=group)
 
+        if split_inputs:
+            key_grad, value_grad = key_value_grad.chunk(2, dim=-1)
+            if not self._config.shared_key_value:
+                key_grad = torch.cat((key_grad, torch.zeros_like(value_grad)), dim=-1)
+                value_grad = torch.cat((torch.zeros_like(value_grad), value_grad), dim=-1)
+            key_input_grad = self.key_value.backward(key_grad.contiguous(), context.pop("key_value"))
+            value_input_grad = self.key_value.backward(value_grad.contiguous(), context.pop("value"))
+            return input_grad, None, key_input_grad, value_input_grad
         input_grad.add_(self.key_value.backward(key_value_grad, context.pop("key_value")))
         return input_grad
 
@@ -497,9 +523,12 @@ class Attention[ConfigType: AttentionConfig](BlockWithBias[ConfigType]):
         kwargs: dict[str, typing.Any],
         losses: dict[str, typing.Any] | None = None,
         metrics: dict[str, typing.Any] | None = None,
+        *,
+        key_input: torch.Tensor | None = None,
+        value_input: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         self._debug(input_, "attn_input", (kwargs[AttentionKwargs.hidden_token_dim], self._hidden_dim), kwargs)
-        query, key_value = self._query_key_value(input_, kwargs)
+        query, key_value = self._query_key_value(input_, kwargs, key_input, value_input)
 
         self._debug(
             key_value.chunk(2, dim=1)[0],

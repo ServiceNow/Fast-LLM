@@ -148,7 +148,13 @@ class LayerWithNamespace(LayerBaseWithNamespace, Layer):
         return [self]
 
     def forward(
-        self, input_: torch.Tensor, kwargs: dict, losses: dict | None = None, metrics: dict | None = None
+        self,
+        input_: torch.Tensor,
+        kwargs: dict,
+        losses: dict | None = None,
+        metrics: dict | None = None,
+        *,
+        extra_kwargs: dict | None = None,
     ) -> torch.Tensor:
         if self._namespace in kwargs:
             kwargs = kwargs[self._namespace]
@@ -156,6 +162,8 @@ class LayerWithNamespace(LayerBaseWithNamespace, Layer):
             # TODO: Forward meta doesn't go through preprocessing so doesn't have a namespace.
             #   Using kwargs as-is since it's generally unused.
             assert isinstance(input_, TensorMeta)
+        if extra_kwargs is not None:
+            kwargs = kwargs | extra_kwargs
         return self._layer.forward(input_, kwargs, losses, metrics)
 
     def unwrap(self) -> "Layer":

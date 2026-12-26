@@ -31,6 +31,7 @@ class BlockDimNames:
 
 
 class BlockKwargs:
+    loop_message_summaries = "loop_message_summaries"
     batch_dim = "batch_dim"
     sequence_k_dim = "sequence_k_dim"
     key_value_token_dim = "key_value_token_dim"
@@ -154,11 +155,18 @@ class BlockLoopConfig(Config):
     passes: int = Field(default=2, desc="Total executions of the shared core.", valid=check_field(Assert.geq, 1))
     damped: bool = Field(default=False, desc="Scale each core residual by the inverse of the pass count.")
     gated: bool = Field(default=False, desc="Learn a zero-initialized gate from the anchor to the previous output.")
+    message_gate_rank: int = Field(
+        default=0, desc="Rank of previous-pass message gates. Zero disables them.", valid=check_field(Assert.geq, 0)
+    )
 
     def _validate(self):
         super()._validate()
         if self.gated and (self.damped or self.passes == 1):
             raise ValueError("A gated loop requires at least two passes and no fixed damping.")
+        if self.message_gate_rank and (self.damped or self.gated or self.passes < 2 or self.end - self.start < 2):
+            raise ValueError("Message gating requires at least two blocks and passes, with other gates disabled.")
+        if self.message_gate_rank % 64:
+            raise ValueError("The message gate rank must be a multiple of 64 for aligned weight buffers.")
 
 
 @config_class(dynamic_type={BlockSequenceConfig: "pattern"})
