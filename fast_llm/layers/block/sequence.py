@@ -19,6 +19,7 @@ from fast_llm.layers.block.config import (
     PatternBlockSequenceConfig,
 )
 from fast_llm.layers.block.loop_messages import LoopMessageReader
+from fast_llm.layers.block.loop_residuals import LoopResidualReader, make_loop_keys
 from fast_llm.layers.common.peft.config import PeftConfig
 from fast_llm.tensor import ParameterMeta, TensorMeta
 from fast_llm.utils import safe_merge_dicts
@@ -95,6 +96,7 @@ class LoopedBlockRange(Layer):
         damped: bool = False,
         gated: bool = False,
         message_gated: bool = False,
+        loop_residuals: bool = False,
     ):
         super().__init__(distributed_config)
         self._layers = torch.nn.ModuleList(layers)
@@ -102,6 +104,7 @@ class LoopedBlockRange(Layer):
         self._damped = damped
         self._gated = gated
         self._message_gated = message_gated
+        self._loop_residuals = loop_residuals
         self.module_name = layers[0].module_name
         self.layer_count = sum(layer.layer_count for layer in layers)
 
@@ -116,6 +119,8 @@ class LoopedBlockRange(Layer):
         # The attention cache lists are shared across namespaces and indexed in execution order.
         anchor = input_
         is_meta = isinstance(anchor, TensorMeta)
+        if self._loop_residuals and not is_meta:
+            return self._forward_with_loop_residuals(anchor, kwargs, losses, metrics)
         if self._message_gated and not is_meta:
             return self._forward_with_messages(anchor, kwargs, losses, metrics)
         for pass_index in range(self._passes):
@@ -128,6 +133,33 @@ class LoopedBlockRange(Layer):
             if self._damped and not is_meta:
                 input_ = pass_input + (input_ - pass_input) / self._passes
         return input_
+
+    def _forward_with_loop_residuals(self, anchor, kwargs, losses, metrics):
+        core = self._layers[0].unwrap()
+        prelude_key, *block_keys = core.loop_residual_keys.unbind(0)
+        midpoint = len(self._layers) // 2
+        previous_values, previous_keys = (), ()
+        for pass_index in range(self._passes):
+            sources = (anchor, *previous_values)
+            keys = (prelude_key, *previous_keys)
+            current_values = ()
+            current_keys = tuple(block_keys[2 * pass_index : 2 * (pass_index + 1)])
+            for block_index, layers in enumerate((self._layers[:midpoint], self._layers[midpoint:])):
+                partial = torch.zeros_like(anchor)
+                for layer_index, layer in enumerate(layers):
+                    context = (
+                        pass_index,
+                        sources + current_values,
+                        keys + current_keys[:block_index],
+                        block_keys[2 * (self._passes + pass_index) + block_index],
+                        layer_index > 0,
+                    )
+                    partial = layer(
+                        partial, kwargs, losses, metrics, extra_kwargs={BlockKwargs.loop_residual_sources: context}
+                    )
+                current_values += (partial,)
+            previous_values, previous_keys = current_values, current_keys
+        return core.loop_residual_output(0, 0, sources + current_values, keys + current_keys)
 
     def _forward_with_messages(self, anchor, kwargs, losses, metrics):
         previous = None
@@ -199,6 +231,14 @@ class PatternBlockSequence[ConfigType: PatternBlockSequenceConfig](BlockBase[Con
             for index in range(config.loop.start, config.loop.end):
                 self[index].loop_messages = LoopMessageReader(hidden_dim.global_size, config.loop.message_gate_rank)
 
+        if loop is not None and loop.loop_residuals:
+            if hidden_dim.size != hidden_dim.global_size:
+                raise ValueError("LoopRes requires local hidden channels.")
+            for index in range(loop.start, loop.end):
+                self[index].loop_residuals = LoopResidualReader(hidden_dim.global_size, loop.passes, 2)
+            self[loop.start].loop_residual_keys = make_loop_keys(hidden_dim.global_size, loop.passes)
+            self[loop.start].loop_residual_output = LoopResidualReader(hidden_dim.global_size, 1, 1)
+
     @functools.cached_property
     def _layers_with_namespace(self) -> list[Layer]:
         # This needs to be in a property because `module_name` is set after `__init__`.
@@ -224,6 +264,7 @@ class PatternBlockSequence[ConfigType: PatternBlockSequenceConfig](BlockBase[Con
             damped=loop.damped,
             gated=loop.gated,
             message_gated=bool(loop.message_gate_rank),
+            loop_residuals=loop.loop_residuals,
         )
         return [*layers[: loop.start], core, *layers[loop.end :]]
 

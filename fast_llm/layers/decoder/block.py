@@ -168,8 +168,16 @@ class DecoderBlock[ConfigType: DecoderBlockConfig](Block[ConfigType]):
         self._debug(None, "begin", hidden_dims, kwargs)
         fw_input = input_
         summaries = kwargs.get(BlockKwargs.loop_message_summaries)
+        residual_sources = kwargs.get(BlockKwargs.loop_residual_sources)
         if summaries is None:
-            hidden_states = self.norm_1(input_)
+            mixer_input = input_
+            if residual_sources is not None:
+                pass_index, sources, keys, partial_key, has_partial = residual_sources
+                mixer_input = self.loop_residuals(
+                    pass_index, 0, sources + (input_,) if has_partial else sources,
+                    keys + (partial_key,) if has_partial else keys,
+                )
+            hidden_states = self.norm_1(mixer_input)
             self._debug(hidden_states, "norm_1", hidden_dims, kwargs)
             hidden_states, bias = self.mixer(hidden_states, kwargs, metrics=metrics)
         else:
@@ -199,6 +207,8 @@ class DecoderBlock[ConfigType: DecoderBlockConfig](Block[ConfigType]):
             input_ = self._bias_dropout_add(hidden_states, bias, input_)
         self._debug(input_, "mixer_residual", hidden_dims, kwargs)
         mlp_input = input_ if summaries is None else gates["mlp"](input_, mlp_message)
+        if residual_sources is not None:
+            mlp_input = self.loop_residuals(pass_index, 1, sources + (input_,), keys + (partial_key,))
         hidden_states = self.norm_2(mlp_input)
         self._debug(hidden_states, "norm_2", hidden_dims, kwargs)
         hidden_states, bias = self.mlp(hidden_states, kwargs, losses, metrics)

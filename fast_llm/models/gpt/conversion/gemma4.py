@@ -700,14 +700,17 @@ class Gemma4HuggingfaceCheckpointHandler(HuggingfaceStateDictCheckpointHandler):
             return f"decoder.{decoder.loop.start}.loop_gate"
         return None
 
-    def _message_gate_names(self) -> list[str]:
-        return sorted(name for name in self._model.parameter_names if ".loop_messages." in name)
+    def _loop_parameter_names(self) -> list[str]:
+        return sorted(
+            name for name in self._model.parameter_names
+            if ".loop_messages." in name or ".loop_residual" in name
+        )
 
     def _create_weight_converters(self) -> list[WeightConverter]:
         converters = super()._create_weight_converters()
         if (name := self._loop_gate_name) is not None:
             converters.append(WeightConverter(name, name))
-        converters.extend(WeightConverter(name, name) for name in self._message_gate_names())
+        converters.extend(WeightConverter(name, name) for name in self._loop_parameter_names())
         return converters
 
     def _load_weights(self, config, device):
@@ -718,7 +721,7 @@ class Gemma4HuggingfaceCheckpointHandler(HuggingfaceStateDictCheckpointHandler):
 
         # Reproduce the same inserted weights on every importing rank.
         generator = torch.Generator().manual_seed(self._model.config.distributed.seed)
-        for name in self._message_gate_names():
+        for name in self._loop_parameter_names():
             meta = self._model.get_parameter_stage(name).get_parameter_meta(name)
             tensor = torch.empty(meta.global_shape, dtype=meta.dtype)
             meta.param_init_method(meta, tensor, generator)
